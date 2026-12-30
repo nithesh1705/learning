@@ -1,4 +1,4 @@
-import argparse
+import calendar
 import datetime
 import json
 import os
@@ -34,9 +34,7 @@ GCP_JSON_PATH = "/home/ipruvm/IT_Transformation_Agents/Neel/ipru-generic-private
 PROJECT_ID = "ipru-generic-private"
 REGION = "asia-south1"
 
-OUTPUT_EXCEL_PATH = (
-    "/home/ipruvm/IT_Transformation_Agents/Agent_Knowledge_Gap_Analysis_Sept.xlsx"
-)
+OUTPUT_DIR = "/home/ipruvm/IT_Transformation_Agents"
 
 TARGET_TO_EMAILS = [
     
@@ -46,10 +44,11 @@ TARGET_TO_EMAILS = [
 BATCH_SIZE = 5          # Number of calls evaluated in a single LLM request
 MAX_WORKERS = 10        # Controlled concurrency to stay well within Vertex AI QPM limits
 
-# Test vs Full-Month Controls
-TEST_MODE = True        # Set to False (or pass --full-month) to run all 30 days
+# Audit Scope & Test Controls (Change AUDIT_MONTH here, e.g., "2026-09", "2026-10", "2026-12")
+AUDIT_MONTH = "2026-09" # Format: YYYY-MM
+TEST_MODE = True        # Set to False to run all days in AUDIT_MONTH
 TEST_DAYS = 3           # Number of days to audit when TEST_MODE is True
-SEND_EMAIL = False      # Set to True (or pass --send-email) to send the HTML mailer
+SEND_EMAIL = False      # Set to True to send the HTML mailer
 
 # ---------------------------------------------------------
 # 2. FINANCIAL / TECHNICAL KNOWLEDGE AUDIT PROMPT
@@ -416,14 +415,14 @@ def generate_excel_report(call_audits, gap_summary, systematic_issues, output_pa
 
     print(f"Full Excel report saved locally on VM at: {output_path}")
 
-def send_cs_mailer(total_calls, calls_with_gaps, gap_summary_list, systematic_issues_list=None):
+def send_cs_mailer(total_calls, calls_with_gaps, gap_summary_list, systematic_issues_list=None, month_label="", output_path=""):
     print("\n--- 4. Dispatched Executive HTML Mailer (No Attachment) ---")
     smtp_server, port = "smtp.falconide.com", 587
     username, password = "icicipruamccomfal", "Ipru#020818"
     from_email = "Website CS Knowledge Audit Agent<genai@icicipruamc.com>"
     to_email_str = ", ".join(TARGET_TO_EMAILS)
 
-    subject = "Website CS Agent Financial Knowledge Gap & Quality Audit Report - September 2026"
+    subject = f"Website CS Agent Financial Knowledge Gap & Quality Audit Report - {month_label}"
 
     table_rows = []
     for item in gap_summary_list[:10]:
@@ -463,7 +462,7 @@ def send_cs_mailer(total_calls, calls_with_gaps, gap_summary_list, systematic_is
         </h2>
         <p>Dear Team,</p>
         <p>
-            Please find the automated Knowledge Gap analysis summary for contact centre calls audited across <strong>September 2026</strong>. 
+            Please find the automated Knowledge Gap analysis summary for contact centre calls audited across <strong>{month_label}</strong>. 
             This audit focuses strictly on <strong>identifiable mutual fund queries, exact agent struggles, and synced domain knowledge gaps</strong> (junk/unintelligible transcripts and telecom/audio noise excluded).
         </p>
 
@@ -499,7 +498,7 @@ def send_cs_mailer(total_calls, calls_with_gaps, gap_summary_list, systematic_is
         </table>
 
         <p style="margin-top: 25px;">
-            <em>Note: The full detailed workbook containing all call-level audits, categorized summaries, and systematic digital issues has been generated and stored locally on the VM at: <code>{OUTPUT_EXCEL_PATH}</code>.</em>
+            <em>Note: The full detailed workbook containing all call-level audits, categorized summaries, and systematic digital issues has been generated and stored locally on the VM at: <code>{output_path}</code>.</em>
         </p>
 
         <p style="margin-top: 30px;">Best Regards,<br><strong>Gen-AI & IT Transformation Quality Team</strong></p>
@@ -520,18 +519,24 @@ def send_cs_mailer(total_calls, calls_with_gaps, gap_summary_list, systematic_is
     except Exception as e:
         print(f"Failed to send email: {e}")
 
-def run_agent_knowledge_gap_pipeline(days_limit=None, send_email=None):
+def run_agent_knowledge_gap_pipeline():
     start_time = time.time()
 
-    if days_limit is None:
-        days_limit = TEST_DAYS if TEST_MODE else 30
-    if send_email is None:
-        send_email = SEND_EMAIL
+    year, month = map(int, AUDIT_MONTH.strip().split("-"))
+    num_days_in_month = calendar.monthrange(year, month)[1]
+    month_dt = datetime.date(year, month, 1)
+    month_label = month_dt.strftime("%B %Y")
+    month_short = month_dt.strftime("%b_%Y")
+    partition_prefix = f"{year}{month:02d}"
 
+    days_to_run = min(TEST_DAYS, num_days_in_month) if TEST_MODE else num_days_in_month
+    send_email = SEND_EMAIL
+
+    base_excel_path = f"{OUTPUT_DIR}/Agent_Knowledge_Gap_Analysis_{month_short}.xlsx"
     output_path = (
-        OUTPUT_EXCEL_PATH.replace(".xlsx", f"_{days_limit}Day_Test.xlsx")
-        if days_limit < 30
-        else OUTPUT_EXCEL_PATH
+        base_excel_path.replace(".xlsx", f"_{days_to_run}Day_Test.xlsx")
+        if days_to_run < num_days_in_month
+        else base_excel_path
     )
 
     conn_str = (
@@ -544,13 +549,12 @@ def run_agent_knowledge_gap_pipeline(days_limit=None, send_email=None):
     metadata_table = service_client.get_table_client("CUTSOMERSUPPORTMETADATA")
     transcript_table = service_client.get_table_client("CSAUDIOANALYSIS")
 
-    # Cover requested number of days in September 2026 (up to 30 days: 20260901 to 20260930)
-    sept_keys = [f"202609{day:02d}" for day in range(1, min(days_limit, 30) + 1)]
+    partition_keys = [f"{partition_prefix}{day:02d}" for day in range(1, days_to_run + 1)]
 
     raw_call_records = []
-    print(f"--- 1. Querying Azure Table Storage for {len(sept_keys)} days ({sept_keys[0]} to {sept_keys[-1]}) ---")
+    print(f"--- 1. Querying Azure Table Storage for {month_label} ({len(partition_keys)} days: {partition_keys[0]} to {partition_keys[-1]}) ---")
 
-    for part_key in sept_keys:
+    for part_key in partition_keys:
         try:
             meta_entities = metadata_table.query_entities(
                 f"PartitionKey eq '{part_key}'",
@@ -609,7 +613,7 @@ def run_agent_knowledge_gap_pipeline(days_limit=None, send_email=None):
             continue
 
     total_records = len(raw_call_records)
-    print(f"Total actionable transcripts retained for audit across September: {total_records:,}")
+    print(f"Total actionable transcripts retained for audit across {month_label}: {total_records:,}")
 
     if not raw_call_records:
         print("No calls found. Exiting.")
@@ -779,6 +783,8 @@ def run_agent_knowledge_gap_pipeline(days_limit=None, send_email=None):
             calls_with_gaps=calls_with_gaps_count,
             gap_summary_list=gap_summary_list,
             systematic_issues_list=systematic_issues,
+            month_label=month_label,
+            output_path=output_path,
         )
     else:
         print("\n--- 4. Email Dispatch Skipped (Test Mode / SEND_EMAIL=False) ---")
@@ -790,12 +796,4 @@ def run_agent_knowledge_gap_pipeline(days_limit=None, send_email=None):
     print(f"=======================================================\n")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run Agent Knowledge Gap Analysis Pipeline")
-    parser.add_argument("--days", type=int, default=None, help="Number of days to run (e.g., 3 for testing)")
-    parser.add_argument("--full-month", action="store_true", help="Run for all 30 days of September")
-    parser.add_argument("--send-email", action="store_true", help="Send executive HTML email report")
-    args = parser.parse_args()
-
-    days_arg = 30 if args.full_month else args.days
-    email_arg = True if args.send_email else None
-    run_agent_knowledge_gap_pipeline(days_limit=days_arg, send_email=email_arg)
+    run_agent_knowledge_gap_pipeline()
