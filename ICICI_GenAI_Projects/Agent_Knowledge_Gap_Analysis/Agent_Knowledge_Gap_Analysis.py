@@ -57,12 +57,11 @@ BATCH_AUDIT_PROMPT = """
 You are a Senior Mutual Fund Operations & Product Knowledge Lead for ICICI Prudential AMC.
 Audit the following batch of customer support call transcripts between contact centre agents and investors.
 
-CRITICAL INSTRUCTIONS & STRICT EXCLUSIONS:
-1. JUNK / UNINTELLIGIBLE / TELEPHONY-ONLY CALL FILTERING:
-   - First determine if the transcript contains an identifiable mutual fund customer query (`is_valid_query`: true/false).
-   - Set `is_valid_query`: false if the transcript is garbled ASR gibberish, IVR-only prompts, greetings-only without a query, dead air, or purely telecom/audio/network issues (e.g., "voice not audible", "call drop", "echo", "line disconnected").
-   - DO NOT report audio/telephony/network issues as knowledge gaps.
-   - Always provide a clear, plain-English `call_summary` (1-2 sentences) stating exactly what the investor called about (or why it is unidentifiable if `is_valid_query` is false).
+CRITICAL INSTRUCTIONS:
+1. ANALYZE EVERY CALL (DO NOT SKIP OR DROP CALLS):
+   - Always evaluate every transcript in the batch and provide a clear, plain-English `call_summary` (1-2 sentences) explaining what the investor called about.
+   - Set `call_clarity` to `"Clear"` for normal mutual fund queries, or `"Unclear / Telephony Only"` ONLY if the call is purely dead air, immediate disconnect, or unintelligible audio with zero identifiable query.
+   - DO NOT report audio/telephony/network issues (inaudible voice, call drop, echo, mute) as knowledge gaps. If a call has no knowledge gap, set `has_knowledge_gap`: false and `gaps`: [].
 
 2. PICK THE EXACT CONCERN & CATEGORIZE / SUBCATEGORIZE ACCURATELY:
    - Identify the EXACT concern where the agent got stuck, could not handle the query, gave incomplete guidance, or shared incorrect information.
@@ -97,7 +96,7 @@ OUTPUT STRICT JSON ARRAY ONLY (no markdown code blocks):
 [
   {
     "recording_id": "REC_ID_HERE",
-    "is_valid_query": true,
+    "call_clarity": "Clear",
     "call_summary": "Investor called regarding inability to redeem units online because their mobile number is not linked to the folio.",
     "topics": ["1. Redemption", "2. Mobile Number Linkage"],
     "has_knowledge_gap": true,
@@ -277,22 +276,30 @@ class FastGeminiAuditor:
                 if clean_res.startswith("```"):
                     clean_res = re.sub(r"^```(?:json)?\n?", "", clean_res)
                     clean_res = re.sub(r"\n?```$", "", clean_res)
-                return json.loads(clean_res)
+                parsed = json.loads(clean_res)
+                if isinstance(parsed, dict):
+                    for key in ("results", "calls", "audits", "data"):
+                        if isinstance(parsed.get(key), list):
+                            return parsed[key]
+                    return [parsed]
+                return parsed if isinstance(parsed, list) else []
             except Exception as e:
                 err_str = str(e).lower()
                 if "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str:
                     time.sleep(2 * (attempt + 1))
                     continue
+                if attempt == 2:
+                    print(f"[audit_batch error]: {e}")
                 time.sleep(1)
 
         return [
             {
                 "recording_id": item["AudioFile"],
-                "is_valid_query": False,
-                "call_summary": "Audit skipped due to API failure.",
-                "topics": [],
+                "call_clarity": "Audit Error",
+                "call_summary": "Audit failed due to LLM API/parsing error.",
+                "topics": ["Audit Error"],
                 "has_knowledge_gap": False,
-                "overall_agent_performance": "",
+                "overall_agent_performance": "Audit error - review transcript manually.",
                 "gaps": [],
             }
             for item in batch_items
@@ -302,6 +309,7 @@ def generate_excel_report(call_audits, gap_summary, systematic_issues, output_pa
     print("\n--- 3. Writing Formatted Excel Workbook to VM ---")
     sheet1_cols = [
         "recording id",
+        "Call Clarity",
         "Query Summary",
         "transcription",
         "customer number",
@@ -350,6 +358,7 @@ def generate_excel_report(call_audits, gap_summary, systematic_issues, output_pa
 
         col_width_map = {
             "recording id": 26,
+            "Call Clarity": 22,
             "Query Summary": 42,
             "transcription": 58,
             "customer number": 18,
@@ -638,16 +647,22 @@ def run_agent_knowledge_gap_pipeline():
 
     def process_single_batch(batch):
         audit_results = auditor.audit_batch(batch)
-        res_by_id = {r.get("recording_id"): r for r in audit_results if isinstance(r, dict)}
+        res_by_id = {
+            str(r.get("recording_id", "")).strip(): r
+            for r in audit_results
+            if isinstance(r, dict) and r.get("recording_id")
+        }
 
         batch_audit_rows = []
-        batch_excluded = 0
-        for item in batch:
-            res = res_by_id.get(item["AudioFile"], {})
-            if not res or res.get("is_valid_query") is False:
-                batch_excluded += 1
-                continue
+        for idx, item in enumerate(batch):
+            audio_id = str(item["AudioFile"]).strip()
+            res = res_by_id.get(audio_id)
+            if not res and idx < len(audit_results) and isinstance(audit_results[idx], dict):
+                res = audit_results[idx]
+            if not res:
+                res = {}
 
+            call_clarity = sanitize_excel_value(res.get("call_clarity")) or "Clear"
             call_summary = sanitize_excel_value(res.get("call_summary")) or "Summary not available"
             topics = res.get("topics") or ["General Support Inquiry"]
             topics_str = "\n".join(sanitize_excel_value(t) for t in topics if t)
@@ -706,6 +721,7 @@ def run_agent_knowledge_gap_pipeline():
             batch_audit_rows.append(
                 {
                     "recording id": sanitize_excel_value(item["AudioFile"]),
+                    "Call Clarity": call_clarity,
                     "Query Summary": call_summary,
                     "transcription": item["Transcript"],
                     "customer number": item["CustomerNumber"],
@@ -723,14 +739,13 @@ def run_agent_knowledge_gap_pipeline():
                     "_parsed_gaps": parsed_gaps,
                 }
             )
-        return batch_audit_rows, batch_excluded
+        return batch_audit_rows
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         future_to_batch = {executor.submit(process_single_batch, b): b for b in batches}
         for future in as_completed(future_to_batch):
             try:
-                batch_rows, batch_excl = future.result()
-                excluded_junk_count += batch_excl
+                batch_rows = future.result()
                 for row in batch_rows:
                     parsed_gaps = row.pop("_parsed_gaps", [])
                     for g in parsed_gaps:
@@ -763,8 +778,6 @@ def run_agent_knowledge_gap_pipeline():
             completed_count += 1
             if completed_count % 100 == 0 or completed_count == len(batches):
                 print(f"Progress: {completed_count}/{len(batches)} batches completed ({(completed_count/len(batches)*100):.1f}%)")
-
-    print(f"Excluded unintelligible/junk/telephony-only calls post-audit: {excluded_junk_count:,}")
 
     gap_summary_list = sorted(
         list(gap_freq_counter.values()),
